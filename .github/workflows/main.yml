@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-        - cron: '0 22,1 * * *' # 每天北京时间早上 6:00 和 9:00 各执行一次
+        - cron: '0 0,1 * * *' # 每天北京时间早上 8:00 和 9:00 各执行一次
   workflow_dispatch:
 
 jobs:
