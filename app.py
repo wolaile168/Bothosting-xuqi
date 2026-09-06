@@ -8,11 +8,11 @@ from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱,只用于通知使用，可随意填写
-SESSION_TOKEN = os.environ.get("SESSION_TOKEN") or ""   # session token，默认登录方式,非必须
-DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN") or ""   # Discord Token 备用登录方式, 失败时才使用,必须填写
-GH_TOKEN      = os.environ.get("GH_TOKEN") or ""        # GitHub PAT token,用于自动更新session token,可选
-TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
-TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
+SESSION_TOKEN = os.environ.get("SESSION_TOKEN") or "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJwcm92aWRlciI6ImdpdGh1YiIsImdpdGh1Yl90b2tlbiI6Imdob19kd3NtR1hOMTN6cm1Pc0VqRDFscDE3UzFEWURoTmEwR3VUZTYiLCJpYXQiOjE3ODg2OTU1NDIsImV4cCI6MTc4OTMwMDM0Mn0.ID_ja8ZMet6zz-gWYYXq27UfEuzNfAdqvqS2ICeSMeM"   # session token，默认登录方式,非必须
+DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN") or "MTUyODc5MzQwNDAwMjI3MTM2NA.GKC3DC.K70kbZWw6-v88f7SMzhItp-9ZXrwQdXTP7xUBo"   # Discord Token 备用登录方式, 失败时才使用,必须填写
+GH_TOKEN      = os.environ.get("GH_TOKEN") or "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"        # GitHub PAT token,用于自动更新session token,可选
+TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or "5688613138"      # TG chat id,不填写不通知，需和bot token一起填写生效
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or "8802213018:AAGL1x7Sjo3Fbuz5NUyNHhZ-RIr_NuDxM0E"    # TG bot token 
 
 # 解析 DISCORD_TOKEN
 DC_TOKEN = ""
