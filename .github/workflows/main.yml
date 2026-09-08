@@ -1,9 +1,9 @@
 name: Auto Renew Bot-hosting
 
 on:
-  schedule:
-        - cron: '0 5,7 * * *' # 每天北京时间早上 8:17 和 9:17 各执行一次
-  workflow_dispatch:
+  repository_dispatch:
+    types: [active_cron] # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
+  workflow_dispatch:     # 保留手动触发按钮
 
 jobs:
   Renew-bot:
