@@ -503,30 +503,13 @@ def main():
             time.sleep(5) 
 
             modal_button_clicked = False
-            modal_button_texts = []
             try:
-                sb.click('button:contains("Renew for 4 days")', timeout=15)
+                selector = 'div[role="dialog"] button.btn-primary' 
+                sb.click(selector, timeout=8)
                 modal_button_clicked = True
                 print("✅ 已点击续期按钮")
             except Exception as e:
                 print(f"续期按钮点击失败: {e}")
-                # 收集页面上所有按钮文本，用于判断弹窗按钮的真实名称
-                try:
-                    for b in sb.find_elements("button"):
-                        t = (b.text or "").strip()
-                        if t and len(t) <= 60 and t not in modal_button_texts:
-                            modal_button_texts.append(t)
-                except Exception as diag_err:
-                    print(f"⚠️ 按钮清单收集失败: {diag_err}")
-
-            if not modal_button_clicked:
-                btn_summary = " | ".join(modal_button_texts[:12]) or "（页面无任何 button 文本）"
-                err = f"弹窗内未找到 [Renew for 4 days] 按钮。页面按钮清单: {btn_summary}"
-                print(f"❌ {err}")
-                send_telegram_message(
-                    format_notification("❌ 续期失败", error=err, expiry_date=current_expiry or "（未获取到）")
-                )
-                return
 
             print("⏳ 等待新的过期时间...")
             sb.sleep(6)
@@ -534,7 +517,7 @@ def main():
             # 提取新的到期日期和倒计时
             new_page_text = sb.get_page_source()
             new_expiry = extract_expiry_date(new_page_text)
-            new_match = re.search(r"Renew in (\d{2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"Renewal cooldown (\d{2}:\d{2}:\d{2})", new_page_text)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
@@ -558,18 +541,14 @@ def main():
                         )
                     )
                 else:
-                    if new_expiry:
-                        print(f"⚠️ 续期结果未知，到期日期未变化（续期前后均为 {current_expiry}），请手动检查")
-                        err = f"已点击续期按钮，但到期日期未变化（续期前后均为 {current_expiry}），可能面板拒绝或未到续期窗口"
-                        send_telegram_message(
-                            format_notification("⚠️ 续期可能未成功", error=err, expiry_date=current_expiry)
+                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
+                    send_telegram_message(
+                        format_notification(
+                            "⚠️ 续期可能未成功",
+                            extra="请登录后台检查",
+                            expiry_date=current_expiry or "（未获取到）"
                         )
-                    else:
-                        print("⚠️ 续期后未能从页面提取到到期日期，请手动检查")
-                        err = "续期后页面未提取到到期日期（页面结构可能已变化，或页面未刷新）"
-                        send_telegram_message(
-                            format_notification("⚠️ 续期可能未成功", error=err, expiry_date=current_expiry or "（未获取到）")
-                        )
+                    )
 
         else:
             if countdown_text:
