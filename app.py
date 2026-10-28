@@ -12,7 +12,9 @@ SESSION_TOKEN = os.environ.get("SESSION_TOKEN") or ""   # session token，默认
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN") or ""   # Discord Token 备用登录方式, 失败时才使用,必须填写
 GH_TOKEN      = os.environ.get("GH_TOKEN") or ""        # GitHub PAT token,用于自动更新session token,可选
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
-TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
+
+BILLINGS_URL = "https://bot-hosting.net/a/billings"
 
 # 解析 DISCORD_TOKEN
 DC_TOKEN = ""
@@ -82,17 +84,35 @@ def update_github_secret(secret_name, new_value):
         print(f"❌ 异常: {e}")
         return False
 
-# 发送tg通知
-def send_telegram_message(message: str):
+# 发送tg通知（有截图时用 sendPhoto，失败自动退回纯文字）
+def send_telegram_message(message: str, photo: str = ""):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("⚠️ Telegram 未配置，跳过通知")
         return
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    base = f"https://api.telegram.org/bot{TG_BOT_TOKEN}"
     try:
-        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
+        if photo and os.path.exists(photo):
+            with open(photo, "rb") as f:
+                r = requests.post(f"{base}/sendPhoto",
+                                  data={"chat_id": TG_CHAT_ID, "caption": message[:1024]},
+                                  files={"photo": f}, timeout=30)
+            if r.ok:
+                print("✅ Telegram 通知(含截图)已发送")
+                return
+            print(f"⚠️ 截图发送失败，改发文字: {r.text[:200]}")
+        requests.post(f"{base}/sendMessage", json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
         print("✅ Telegram 通知已发送")
     except Exception as e:
         print(f"❌ Telegram 发送失败: {e}")
+
+# 安全截图
+def shot(sb, name: str) -> str:
+    try:
+        sb.save_screenshot(name)
+        return name
+    except Exception as e:
+        print(f"⚠️ 截图失败: {e}")
+        return ""
 
 # 通知格式
 def format_notification(status: str, extra: str = "", error: str = "", expiry_date: str = "") -> str:
@@ -105,8 +125,8 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         else:
             masked_email = f"{name}@{domain}"
     else:
-        masked_email = EMAIL[:2] + '****' 
-    
+        masked_email = EMAIL[:2] + '****'
+
     lines = [
         "🇫🇮 Bot-hosting 续期通知",
         "",
@@ -132,12 +152,11 @@ def wait_for_turnstile_pass(sb, timeout=30):
         page_lower = sb.get_page_source().lower()
         if not any(x in page_lower for x in cf_indicators):
             print("✅ Turnstile 验证已通过")
-            # sb.save_screenshot("turnstile_passed.png")
             return True
         sb.sleep(1)
     print("❌ Turnstile 验证超时未通过")
     return False
-    
+
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
@@ -157,7 +176,7 @@ def format_countdown(countdown_str: str) -> str:
             return f"{h}h{m}min"
         else:
             return f"{m}min"
-    except:
+    except Exception:
         return countdown_str
 
 # 获取过期日期
@@ -167,20 +186,22 @@ def extract_expiry_date(page_source: str) -> str:
         r"[Ee]xpires\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})",   # Expires 07/07/2026 (MM/DD/YYYY)
         r"(\d{4}/\d{2}/\d{2})\s*[\-–]\s*renew",        # 2026/07/07 - renew
         r"(\d{2}/\d{2}/\d{4})\s*[\-–]\s*renew",        # 07/07/2026 - renew
-        r"(\d{4}/\d{2}/\d{2})\s*[\-–]\s*renew manually to extend for 4 days", # 2026/07/07 - renew manually to extend for 4 days
     ]
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
             date_str = match.group(1)
-            # 如果是 MM/DD/YYYY 格式，转换为 YYYY/MM/DD
-            if len(date_str.split('/')[-1]) == 4:  # 年份长度4
-                parts = date_str.split('/')
-                if len(parts[0]) == 2:  # 第一部分是2位（月）
-                    # 修正：将 MM/DD/YYYY 转为 YYYY/MM/DD
-                    return f"{parts[2]}/{parts[0]}/{parts[1]}"
+            parts = date_str.split('/')
+            if len(parts[-1]) == 4 and len(parts[0]) == 2:  # MM/DD/YYYY -> YYYY/MM/DD
+                return f"{parts[2]}/{parts[0]}/{parts[1]}"
             return date_str
     return None
+
+# 提取冷却倒计时（两种文案都认）
+def extract_cooldown(page_source: str):
+    m = (re.search(r"Renewal cooldown\s*(\d{2}:\d{2}:\d{2})", page_source)
+         or re.search(r"Renew in\s*(\d{2}:\d{2}:\d{2})", page_source))
+    return m.group(1) if m else None
 
 #   Discord OAuth 登录（SESSION_TOKEN 失效时的备用方案）
 DISCORD_CLIENT_ID   = "884382422530158623"
@@ -217,25 +238,15 @@ def capture_discord_state(sb) -> str:
 
 def discord_authorize(state: str) -> str:
     """用 DC_TOKEN 直接完成 Discord 侧授权，返回跳转回 bot-hosting.net 的 location"""
-    query = urllib.parse.urlencode({
+    params = {
         "client_id":     DISCORD_CLIENT_ID,
         "response_type": "code",
         "redirect_uri":  OAUTH_REDIRECT_URI,
         "scope":         OAUTH_SCOPE,
         "state":         state,
-    })
-    authorize_url = f"{DISCORD_API}?{query}"
-
-    referer = (
-        "https://discord.com/oauth2/authorize?" +
-        urllib.parse.urlencode({
-            "client_id":     DISCORD_CLIENT_ID,
-            "redirect_uri":  OAUTH_REDIRECT_URI,
-            "response_type": "code",
-            "scope":         OAUTH_SCOPE,
-            "state":         state,
-        })
-    )
+    }
+    authorize_url = f"{DISCORD_API}?{urllib.parse.urlencode(params)}"
+    referer = "https://discord.com/oauth2/authorize?" + urllib.parse.urlencode(params)
 
     headers = {
         "accept":           "*/*",
@@ -258,7 +269,6 @@ def discord_authorize(state: str) -> str:
         },
     })
 
-    # 如果配置了代理，Discord API 请求也走代理
     proxies = None
     _is_proxy = os.environ.get("IS_PROXY", "false").lower() == "true"
     _proxy_server = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
@@ -291,7 +301,7 @@ def do_discord_login(sb) -> bool:
 
     state = capture_discord_state(sb)
     if not state:
-        sb.save_screenshot("login_no_state.png")
+        shot(sb, "login_no_state.png")
         return False
 
     location = discord_authorize(state)
@@ -306,12 +316,12 @@ def do_discord_login(sb) -> bool:
 
     if "/error/banned" in url:
         print("🚫 账号已被封禁")
-        sb.save_screenshot("login_banned.png")
+        shot(sb, "login_banned.png")
         return False
 
     if "bot-hosting.net" not in url:
         print(f"❌ 回调后未跳转至 bot-hosting.net，当前 URL：{url}")
-        sb.save_screenshot("login_no_redirect.png")
+        shot(sb, "login_no_redirect.png")
         return False
 
     try:
@@ -320,7 +330,7 @@ def do_discord_login(sb) -> bool:
         body_text = ""
     if "fraud" in body_text.lower():
         print("🚫 触发风控（fraud attempt），可能是 IP 被拦截")
-        sb.save_screenshot("login_fraud.png")
+        shot(sb, "login_fraud.png")
         return False
 
     for _ in range(30):
@@ -337,7 +347,41 @@ def do_discord_login(sb) -> bool:
         print(f"📄 页面正文片段：{body_text[:200].strip()!r}")
     except Exception:
         pass
-    sb.save_screenshot("login_timeout.png")
+    shot(sb, "login_timeout.png")
+    return False
+
+
+def open_billings(sb):
+    print(f"🌐 访问 {BILLINGS_URL} ...")
+    sb.open(BILLINGS_URL)
+    sb.wait_for_ready_state_complete()
+    sb.sleep(3)
+    current_url = sb.get_current_url()
+    print(f"📝 当前URL: {current_url}, Title: {sb.get_title()}")
+    return current_url
+
+
+# 点击弹窗里的续期按钮（等待可用 + 多个选择器兜底）
+def click_modal_renew(sb, wait_seconds=15) -> bool:
+    modal_selectors = [
+        'div[role="dialog"] button.btn-primary',
+        'div[role="dialog"] button:contains("Renew")',
+        '.modal button.btn-primary',
+        '.modal button:contains("Renew")',
+        'button:contains("Confirm")',
+    ]
+    for _ in range(wait_seconds):
+        for sel in modal_selectors:
+            try:
+                if sb.is_element_visible(sel) and sb.is_element_enabled(sel):
+                    text = sb.get_text(sel).strip()
+                    print(f"👉 弹窗按钮: '{text}' ({sel})")
+                    sb.click(sel, timeout=5)
+                    print("✅ 已点击弹窗续期按钮")
+                    return True
+            except Exception as e:
+                print(f"⚠️ {sel} 点击失败: {e}")
+        sb.sleep(1)
     return False
 
 
@@ -349,7 +393,7 @@ def main():
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
-    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
+    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS}
 
@@ -382,33 +426,19 @@ def main():
                 if value:
                     sb.add_cookie({"name": name, "value": value, "domain": "bot-hosting.net"})
 
-            print("🌐 访问 https://bot-hosting.net/a/billings ...")
-            sb.open("https://bot-hosting.net/a/billings")
-            sb.wait_for_ready_state_complete()
-            sb.sleep(3)
-            current_url = sb.get_current_url()
-            current_title = sb.get_title()
-            print(f"📝 当前URL: {current_url}, Title: {current_title}")
-
+            current_url = open_billings(sb)
             if "/a/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
                 login_ok = True
                 print("✅ SESSION_TOKEN 登录成功, 当前已到达账单页")
             else:
-                print(f"❌ SESSION_TOKEN 登录失败，当前URL: {current_url}, 当前标题: {current_title}")
+                print(f"❌ SESSION_TOKEN 登录失败，当前URL: {current_url}")
 
         # 方式2: Discord OAuth 登录（备用）
         if not login_ok and DC_TOKEN:
             _LOGIN_METHOD = "Discord Token"
             print("\n🔄 SESSION_TOKEN 登录失败或未配置，尝试 Discord OAuth 登录...")
             if do_discord_login(sb):
-                print("🌐 访问 https://bot-hosting.net/a/billings ...")
-                sb.open("https://bot-hosting.net/a/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
-
+                current_url = open_billings(sb)
                 if "a/billings" in current_url:
                     login_ok = True
                     print("✅ Discord OAuth 登录成功,当前已到达账单页")
@@ -423,7 +453,8 @@ def main():
                 error_msg = "Discord OAuth 登录失败"
             elif SESSION_TOKEN and DC_TOKEN:
                 error_msg = "SESSION_TOKEN 和 Discord OAuth 均失败"
-            send_telegram_message(format_notification("❌ 登录失败", error=error_msg))
+            send_telegram_message(format_notification("❌ 登录失败", error=error_msg),
+                                  photo=shot(sb, "login_failed.png"))
             return
 
         if _LOGIN_METHOD == "Discord Token":
@@ -458,15 +489,15 @@ def main():
                         if match:
                             countdown_text = match.group(1)
                         break
-                    elif "Renew" in button_text and "in" not in button_text.lower():
+                    elif "Renew" in button_text and " in " not in f" {button_text.lower()} ":
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
-            except Exception as e:
+            except Exception:
                 pass
 
-        # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
+            # 点击外部续期按钮等待弹窗
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
@@ -474,7 +505,9 @@ def main():
                 sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
+                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错",
+                                                          expiry_date=current_expiry or "（未获取到）"),
+                                      photo=shot(sb, "outer_click_failed.png"))
                 return
 
             # 处理弹窗中的 Turnstile
@@ -495,83 +528,64 @@ def main():
 
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
+                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过",
+                                                          expiry_date=current_expiry or "（未获取到）"),
+                                      photo=shot(sb, "turnstile_failed.png"))
                 return
 
-            # 点击续期按钮
-            print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            # 点击弹窗里的续期按钮
+            print("⏳ 等待弹窗续期按钮可用并点击...")
+            time.sleep(3)
+            if not click_modal_renew(sb):
+                print("❌ 弹窗里没找到可点击的续期按钮")
+                send_telegram_message(format_notification("❌ 续期失败", error="弹窗里没找到可点击的续期按钮",
+                                                          expiry_date=current_expiry or "（未获取到）"),
+                                      photo=shot(sb, "modal_button_not_clicked.png"))
+                return
 
-            modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            # 等待生效后刷新账单页再判断
+            print("⏳ 等待续期生效并刷新账单页...")
+            sb.sleep(8)
+            shot(sb, "after_renew_click.png")
+            open_billings(sb)
 
-            print("⏳ 等待新的过期时间...")
-            sb.sleep(6)
-
-            # 提取新的到期日期和倒计时
             new_page_text = sb.get_page_source()
             new_expiry = extract_expiry_date(new_page_text)
-            new_match = re.search(r"Renewal cooldown (\d{2}:\d{2}:\d{2})", new_page_text)
-            if new_match:
-                new_countdown = new_match.group(1)
-                print(f"✅ 续期成功！新的倒计时: {new_countdown}")
-                if new_expiry:
-                    print(f"📅 新的到期日期: {new_expiry}")
-                send_telegram_message(
-                    format_notification(
-                        "✅ 续期成功",
-                        extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后",
-                        expiry_date=new_expiry or "（未获取到）"
-                    )
-                )
+            new_countdown = extract_cooldown(new_page_text)
+            print(f"📅 续期前: {current_expiry} | 续期后: {new_expiry} | 冷却: {new_countdown or '无'}")
+            result_png = shot(sb, "renew_result.png")
+
+            if (new_expiry and new_expiry != current_expiry) or new_countdown:
+                extra = (f"⏱️ 可续期时间: {format_countdown(new_countdown)}后"
+                         if new_countdown else "到期日期已更新")
+                print("✅ 续期成功")
+                send_telegram_message(format_notification("✅ 续期成功", extra=extra,
+                                                          expiry_date=new_expiry or "（未获取到）"),
+                                      photo=result_png)
             else:
-                if new_expiry and new_expiry != current_expiry:
-                    print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
-                    send_telegram_message(
-                        format_notification(
-                            "✅ 续期成功",
-                            extra="到期日期已更新",
-                            expiry_date=new_expiry
-                        )
-                    )
-                else:
-                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
-                    send_telegram_message(
-                        format_notification(
-                            "⚠️ 续期可能未成功",
-                            extra="请登录后台检查",
-                            expiry_date=current_expiry or "（未获取到）"
-                        )
-                    )
+                print("⚠️ 已点击并刷新，到期日期仍未变化，请手动检查")
+                send_telegram_message(format_notification("⚠️ 续期可能未成功",
+                                                          extra="已点击弹窗按钮并刷新，到期日未变，请看截图",
+                                                          expiry_date=current_expiry or "（未获取到）"),
+                                      photo=result_png)
 
         else:
+            skip_png = shot(sb, "renew_skipped.png")
             if countdown_text:
                 friendly = format_countdown(countdown_text)
                 print(f"⏳ 未到续期时间，倒计时: {countdown_text} ({friendly})")
-                send_telegram_message(
-                    format_notification(
-                        "⏳ 未到续期时间",
-                        extra=f"⏱️ 可续期时间: {friendly}后",
-                        expiry_date=current_expiry or "（未获取到）"
-                    )
-                )
+                send_telegram_message(format_notification("⏳ 未到续期时间",
+                                                          extra=f"⏱️ 可续期时间: {friendly}后",
+                                                          expiry_date=current_expiry or "（未获取到）"),
+                                      photo=skip_png)
             else:
                 print("ℹ️ 未找到续期按钮或倒计时，状态未知")
-                send_telegram_message(
-                    format_notification(
-                        "ℹ️ 无需续期",
-                        extra="当前状态未知，请手动检查",
-                        expiry_date=current_expiry or "（未获取到）"
-                    )
-                )
+                send_telegram_message(format_notification("ℹ️ 无需续期",
+                                                          extra="当前状态未知，请手动检查",
+                                                          expiry_date=current_expiry or "（未获取到）"),
+                                      photo=skip_png)
 
-        # 更新SESSION_TOKEN 
+        # 更新SESSION_TOKEN
         print("🔄 检查 SESSION_TOKEN 是否需要更新")
         new_token, token_expiry = get_cookie_info(sb, "session_token")
         old_token = SESSION_TOKEN
@@ -588,7 +602,7 @@ def main():
                 print(f"📋 请手动设置 SESSION_TOKEN = {new_token[:4]}...{new_token[-4:]}")
         else:
             print("✅ SESSION_TOKEN 无需更新")
-        
+
         print("🏁 脚本执行完毕")
 
 if __name__ == "__main__":
