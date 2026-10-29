@@ -482,19 +482,31 @@ def main():
 
         for selector in possible_selectors:
             try:
-                if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
-                    if "Renew in" in button_text:
-                        match = re.search(r"Renew in (\d{2}:\d{2}:\d{2})", button_text)
-                        if match:
-                            countdown_text = match.group(1)
-                        break
-                    elif "Renew" in button_text and " in " not in f" {button_text.lower()} ":
-                        outer_renew_selector = selector
-                        print(f"✅ 续期按钮可用: '{button_text}'")
-                        break
+                if not sb.is_element_visible(selector):
+                    continue
+                button_text = sb.get_text(selector).strip()
+                low = button_text.lower()
+                # 冷却中：Renew in hh:mm:ss / Renewal cooldown hh:mm:ss / 按钮被禁用
+                m = re.search(r"(\d{1,2}:\d{2}:\d{2})", button_text)
+                disabled = False
+                try:
+                    disabled = (sb.get_attribute(selector, "disabled") is not None) or not sb.is_element_enabled(selector)
+                except Exception:
+                    pass
+                if "cooldown" in low or "renew in" in low or m or disabled:
+                    countdown_text = m.group(1) if m else None
+                    print(f"⏳ 续期按钮处于冷却: '{button_text}'")
+                    break
+                if "renew" in low:
+                    outer_renew_selector = selector
+                    print(f"✅ 续期按钮可用: '{button_text}'")
+                    break
             except Exception:
                 pass
+
+        # 页面其他位置的冷却文案兜底
+        if not outer_renew_selector and not countdown_text:
+            countdown_text = extract_cooldown(page_source)
 
         if outer_renew_selector:
             # 点击外部续期按钮等待弹窗
