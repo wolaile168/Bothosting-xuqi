@@ -361,27 +361,57 @@ def open_billings(sb):
     return current_url
 
 
-# 点击弹窗里的续期按钮（等待可用 + 多个选择器兜底）
-def click_modal_renew(sb, wait_seconds=15) -> bool:
-    modal_selectors = [
-        'div[role="dialog"] button.btn-primary',
-        'div[role="dialog"] button:contains("Renew")',
-        '.modal button.btn-primary',
-        '.modal button:contains("Renew")',
-        'button:contains("Confirm")',
-    ]
-    for _ in range(wait_seconds):
-        for sel in modal_selectors:
+# 点击弹窗里的续期按钮（等待 Turnstile token + 按钮可用；JS 扫描所有可见按钮兜底；失败时打印按钮列表）
+_MODAL_JS = r"""
+() => {
+  const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const tok = Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).map(i => i.value || '').join('');
+  const btns = Array.from(document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]')).filter(vis);
+  const info = btns.map((b, i) => ({i, text: (b.innerText || b.value || '').trim().slice(0, 40),
+      disabled: !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || b.classList.contains('disabled')),
+      inModal: !!b.closest('[role="dialog"], .modal, [class*="modal"], [class*="Modal"], [class*="dialog"], [class*="Dialog"], [class*="popup"], [data-state="open"]')}));
+  return {token_len: tok.length, buttons: info};
+}
+"""
+
+_MODAL_WORDS = ("renew", "confirm", "claim", "continue", "submit", "extend", "yes")
+
+def click_modal_renew(sb, wait_seconds=40) -> bool:
+    outer_texts = ("renew free plan",)
+    last = None
+    for sec in range(wait_seconds):
+        try:
+            last = sb.execute_script("return (" + _MODAL_JS + ")()")
+        except Exception as e:
+            print(f"⚠️ 读取弹窗按钮失败: {e}")
+            sb.sleep(1)
+            continue
+        btns = last.get("buttons", [])
+        cands = [b for b in btns if any(w in b["text"].lower() for w in _MODAL_WORDS)]
+        # 优先弹窗内、非外部按钮、DOM 中靠后的
+        cands.sort(key=lambda b: (not b["inModal"], b["text"].lower() in outer_texts, -b["i"]))
+        enabled = [b for b in cands if not b["disabled"]]
+        if enabled and (enabled[0]["inModal"] or enabled[0]["text"].lower() not in outer_texts):
+            b = enabled[0]
+            print(f"👉 弹窗按钮: '{b['text']}' (inModal={b['inModal']}, token_len={last.get('token_len')})")
             try:
-                if sb.is_element_visible(sel) and sb.is_element_enabled(sel):
-                    text = sb.get_text(sel).strip()
-                    print(f"👉 弹窗按钮: '{text}' ({sel})")
-                    sb.click(sel, timeout=5)
-                    print("✅ 已点击弹窗续期按钮")
-                    return True
+                sb.execute_script("""
+                  const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+                  const btns = Array.from(document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]')).filter(vis);
+                  btns[arguments[0]].scrollIntoView({block: 'center'});
+                  btns[arguments[0]].click();
+                """, b["i"])
+                print("✅ 已点击弹窗续期按钮")
+                return True
             except Exception as e:
-                print(f"⚠️ {sel} 点击失败: {e}")
+                print(f"⚠️ 点击失败: {e}")
+        if sec % 10 == 0:
+            print(f"⏳ 等待弹窗按钮可用... token_len={last.get('token_len')} 候选={[(b['text'], b['disabled'], b['inModal']) for b in cands]}")
         sb.sleep(1)
+    print(f"🔍 页面可见按钮: {[(b['text'], 'disabled' if b['disabled'] else 'ok', 'modal' if b['inModal'] else '') for b in (last or {}).get('buttons', [])]}")
+    print(f"🔍 Turnstile token 长度: {(last or {}).get('token_len')}")
     return False
 
 
@@ -548,6 +578,7 @@ def main():
             # 点击弹窗里的续期按钮
             print("⏳ 等待弹窗续期按钮可用并点击...")
             time.sleep(3)
+            shot(sb, "modal_before_click.png")
             if not click_modal_renew(sb):
                 print("❌ 弹窗里没找到可点击的续期按钮")
                 send_telegram_message(format_notification("❌ 续期失败", error="弹窗里没找到可点击的续期按钮",
