@@ -192,11 +192,19 @@ def extract_expiry_date(page_source: str) -> str:
         r"[Ee]xpires\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})",   # Expires 07/07/2026 (MM/DD/YYYY)
         r"(\d{4}/\d{2}/\d{2})\s*[\-–]\s*renew",        # 2026/07/07 - renew
         r"(\d{2}/\d{2}/\d{4})\s*[\-–]\s*renew",        # 07/07/2026 - renew
+        r"[Ee]xpir\w*\s*(?:on|at|date)?\s*[:\-]?\s*(\d{4}[/-]\d{2}[/-]\d{2})",  # Expiry date: 2026-11-14
+        r"[Ee]xpir\w*\s*(?:on|at|date)?\s*[:\-]?\s*([A-Z][a-z]{2,8}\.?\s+\d{1,2},?\s+\d{4})",  # Expires Nov 14, 2026
+        r"[Ee]xpir\w*\s*(?:on|at|date)?\s*[:\-]?\s*(\d{1,2}\s+[A-Z][a-z]{2,8}\.?\s+\d{4})",  # Expires 14 Nov 2026
     ]
     for pattern in patterns:
-        match = re.search(pattern, page_source)
+        match = re.search(pattern, page_source, re.I)
         if match:
-            date_str = match.group(1)
+            date_str = match.group(1).strip()
+            for fmt in ("%b %d, %Y", "%b %d %Y", "%B %d, %Y", "%B %d %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(date_str.replace(".", ""), fmt).strftime("%Y/%m/%d")
+                except ValueError:
+                    pass
             parts = date_str.split('/')
             if len(parts[-1]) == 4 and len(parts[0]) == 2:  # MM/DD/YYYY -> YYYY/MM/DD
                 return f"{parts[2]}/{parts[0]}/{parts[1]}"
@@ -383,14 +391,62 @@ _MODAL_JS = r"""
 
 _MODAL_WORDS = ("renew", "confirm", "claim", "continue", "submit", "extend", "yes")
 
+def js_eval(sb, expr: str):
+    """兼容普通 Selenium 模式与 UC/CDP 模式执行 JS 并取回结果。
+    CDP 模式下顶层不能写 return（会报 Illegal return statement），
+    所以统一用 JSON.stringify 包一层，先试带 return，失败再试不带 return。"""
+    wrapped = f"JSON.stringify(({expr}))"
+    last_err = None
+    for code in (f"return {wrapped};", wrapped):
+        try:
+            res = sb.execute_script(code)
+            if res is None:
+                continue
+            if isinstance(res, str):
+                try:
+                    return json.loads(res)
+                except Exception:
+                    return res
+            return res
+        except Exception as e:
+            last_err = e
+    cdp = getattr(sb, "cdp", None)
+    if cdp is not None and hasattr(cdp, "evaluate"):
+        try:
+            res = cdp.evaluate(wrapped)
+            return json.loads(res) if isinstance(res, str) else res
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(str(last_err).splitlines()[0] if last_err else "JS 无返回值")
+
+
+_CLICK_JS = r"""
+(() => {
+  const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const btns = Array.from(document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]')).filter(vis);
+  const b = btns[__IDX__];
+  if (!b) return false;
+  b.scrollIntoView({block: 'center'});
+  b.click();
+  return true;
+})()
+"""
+
+
 def click_modal_renew(sb, wait_seconds=40) -> bool:
     outer_texts = ("renew free plan",)
     last = None
+    err_printed = False
     for sec in range(wait_seconds):
         try:
-            last = sb.execute_script("return (" + _MODAL_JS + ")()")
+            last = js_eval(sb, "(" + _MODAL_JS + ")()")
+            if not isinstance(last, dict):
+                raise RuntimeError(f"返回值异常: {str(last)[:100]}")
         except Exception as e:
-            print(f"⚠️ 读取弹窗按钮失败: {e}")
+            if not err_printed:
+                print(f"⚠️ 读取弹窗按钮失败: {e}")
+                err_printed = True
             sb.sleep(1)
             continue
         btns = last.get("buttons", [])
@@ -402,15 +458,11 @@ def click_modal_renew(sb, wait_seconds=40) -> bool:
             b = enabled[0]
             print(f"👉 弹窗按钮: '{b['text']}' (inModal={b['inModal']}, token_len={last.get('token_len')})")
             try:
-                sb.execute_script("""
-                  const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
-                    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
-                  const btns = Array.from(document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]')).filter(vis);
-                  btns[arguments[0]].scrollIntoView({block: 'center'});
-                  btns[arguments[0]].click();
-                """, b["i"])
-                print("✅ 已点击弹窗续期按钮")
-                return True
+                ok = js_eval(sb, _CLICK_JS.replace("__IDX__", str(int(b["i"]))).strip())
+                if ok is not False:
+                    print("✅ 已点击弹窗续期按钮")
+                    return True
+                print("⚠️ 按钮已消失，重试")
             except Exception as e:
                 print(f"⚠️ 点击失败: {e}")
         if sec % 10 == 0:
