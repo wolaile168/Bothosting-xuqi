@@ -14,7 +14,13 @@ GH_TOKEN      = os.environ.get("GH_TOKEN") or ""        # GitHub PAT token,用�
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 
-BILLINGS_URL = "https://bot-hosting.net/a/billings"
+BILLINGS_URL = "https://bot-hosting.net/dash/billings"
+
+def is_billings_url(url: str) -> bool:
+    """bot-hosting 账单页：旧路径 /a/billings，新路径 /dash/billings"""
+    return (("/a/billings" in url or "/dash/billings" in url)
+            and "/login" not in url and "error=" not in url)
+
 
 # 解析 DISCORD_TOKEN
 DC_TOKEN = ""
@@ -457,7 +463,7 @@ def main():
                     sb.add_cookie({"name": name, "value": value, "domain": "bot-hosting.net"})
 
             current_url = open_billings(sb)
-            if "/a/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+            if is_billings_url(current_url):
                 login_ok = True
                 print("✅ SESSION_TOKEN 登录成功, 当前已到达账单页")
             else:
@@ -469,7 +475,7 @@ def main():
             print("\n🔄 SESSION_TOKEN 登录失败或未配置，尝试 Discord OAuth 登录...")
             if do_discord_login(sb):
                 current_url = open_billings(sb)
-                if "a/billings" in current_url:
+                if is_billings_url(current_url):
                     login_ok = True
                     print("✅ Discord OAuth 登录成功,当前已到达账单页")
                 else:
