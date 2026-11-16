@@ -434,7 +434,64 @@ _CLICK_JS = r"""
 """
 
 
-def click_modal_renew(sb, wait_seconds=40) -> bool:
+_COORD_JS = r"""
+(() => {
+  const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const btns = Array.from(document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]')).filter(vis);
+  const b = btns[__IDX__];
+  if (!b) return null;
+  b.scrollIntoView({block: 'center'});
+  const r = b.getBoundingClientRect();
+  const bar = (window.outerHeight - window.innerHeight) || 0;
+  return {x: Math.round(window.screenX + r.left + r.width / 2),
+          y: Math.round(window.screenY + bar + r.top + r.height / 2)};
+})()
+"""
+
+# 读取页面上的提示（toast / alert），用于判断点击后网站返回了什么
+_TOAST_JS = r"""
+(() => {
+  const sel = '[role="alert"], [role="status"], .toast, [class*="toast"], [class*="Toast"], .alert, [class*="notification"], [class*="snackbar"]';
+  return Array.from(document.querySelectorAll(sel)).map(e => (e.innerText || '').trim()).filter(t => t).join(' | ').slice(0, 300);
+})()
+"""
+
+
+def read_toast(sb, seconds=8) -> str:
+    seen = ""
+    for _ in range(seconds):
+        try:
+            t = js_eval(sb, _TOAST_JS) or ""
+            if t and t != seen:
+                seen = t
+                print(f"💬 页面提示: {t}")
+        except Exception:
+            pass
+        sb.sleep(1)
+    return seen
+
+
+def gui_click_button(sb, idx: int) -> bool:
+    """用真实鼠标点击（isTrusted=true），部分站点会忽略 JS 的 element.click()"""
+    try:
+        c = js_eval(sb, _COORD_JS.replace("__IDX__", str(int(idx))).strip())
+        if not isinstance(c, dict):
+            return False
+        sb.sleep(0.8)
+        c = js_eval(sb, _COORD_JS.replace("__IDX__", str(int(idx))).strip()) or c
+        if hasattr(sb, "uc_gui_click_x_y"):
+            sb.uc_gui_click_x_y(c["x"], c["y"])
+        else:
+            subprocess.run(["xdotool", "mousemove", str(c["x"]), str(c["y"]), "click", "1"], timeout=5)
+        print(f"🖱️ 已用真实鼠标点击 ({c['x']}, {c['y']})")
+        return True
+    except Exception as e:
+        print(f"⚠️ 真实鼠标点击失败: {e}")
+        return False
+
+
+def click_modal_renew(sb, wait_seconds=40, use_gui=True) -> bool:
     outer_texts = ("renew free plan",)
     last = None
     err_printed = False
@@ -457,6 +514,9 @@ def click_modal_renew(sb, wait_seconds=40) -> bool:
         if enabled and (enabled[0]["inModal"] or enabled[0]["text"].lower() not in outer_texts):
             b = enabled[0]
             print(f"👉 弹窗按钮: '{b['text']}' (inModal={b['inModal']}, token_len={last.get('token_len')})")
+            if use_gui and gui_click_button(sb, b["i"]):
+                print("✅ 已点击弹窗续期按钮")
+                return True
             try:
                 ok = js_eval(sb, _CLICK_JS.replace("__IDX__", str(int(b["i"]))).strip())
                 if ok is not False:
@@ -646,13 +706,40 @@ def main():
 
             # 等待生效后刷新账单页再判断
             print("⏳ 等待续期生效并刷新账单页...")
-            sb.sleep(8)
+            toast = read_toast(sb, 8)
             shot(sb, "after_renew_click.png")
             open_billings(sb)
+            sb.sleep(3)
 
             new_page_text = sb.get_page_source()
             new_expiry = extract_expiry_date(new_page_text)
             new_countdown = extract_cooldown(new_page_text)
+
+            # 日期没变也没冷却：真实点击可能没生效，换 JS 点击再走一遍弹窗
+            if not ((new_expiry and new_expiry != current_expiry) or new_countdown):
+                print("🔁 到期日未变化，重新打开弹窗用 JS 点击再试一次...")
+                try:
+                    sb.click(outer_renew_selector, timeout=8)
+                except Exception:
+                    try:
+                        js_eval(sb, """(() => { const b = Array.from(document.querySelectorAll('button')).find(x => /renew free plan/i.test(x.innerText || '')); if (b) { b.click(); return true; } return false; })()""")
+                    except Exception:
+                        pass
+                sb.sleep(3)
+                try:
+                    sb.uc_gui_click_captcha()
+                except Exception:
+                    pass
+                wait_for_turnstile_pass(sb, timeout=30)
+                if click_modal_renew(sb, use_gui=False):
+                    toast = read_toast(sb, 8) or toast
+                    open_billings(sb)
+                    sb.sleep(3)
+                    new_page_text = sb.get_page_source()
+                    new_expiry = extract_expiry_date(new_page_text)
+                    new_countdown = extract_cooldown(new_page_text)
+            if toast:
+                print(f"💬 网站最后提示: {toast}")
             print(f"📅 续期前: {current_expiry} | 续期后: {new_expiry} | 冷却: {new_countdown or '无'}")
             result_png = shot(sb, "renew_result.png")
 
@@ -666,7 +753,7 @@ def main():
             else:
                 print("⚠️ 已点击并刷新，到期日期仍未变化，请手动检查")
                 send_telegram_message(format_notification("⚠️ 续期可能未成功",
-                                                          extra="已点击弹窗按钮并刷新，到期日未变，请看截图",
+                                                          extra=f"已点击弹窗按钮并刷新，到期日未变，请看截图。网站提示: {toast or '无'}",
                                                           expiry_date=current_expiry or "（未获取到）"),
                                       photo=result_png)
 
