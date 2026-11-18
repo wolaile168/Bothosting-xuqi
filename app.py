@@ -150,18 +150,51 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
     lines.append(f"⏱️ 登录时间: {now}")
     return "\n".join(lines)
 
-# 等待Turnstile验证通过
+# 等待Turnstile验证通过（以 cf-turnstile-response token 是否生成为准，页面文字判断不可靠）
+_TOKEN_JS = "Array.from(document.querySelectorAll('input[name=cf-turnstile-response]')).map(i => i.value || '').join('').length"
+
+def turnstile_token_len(sb) -> int:
+    try:
+        n = js_eval(sb, _TOKEN_JS)
+        return int(n) if isinstance(n, (int, float)) else 0
+    except Exception:
+        return 0
+
 def wait_for_turnstile_pass(sb, timeout=30):
     start = time.time()
-    cf_indicators = ["verify you are human", "确认您是真人", "troubleshoot", "just a moment"]
     while time.time() - start < timeout:
-        page_lower = sb.get_page_source().lower()
-        if not any(x in page_lower for x in cf_indicators):
-            print("✅ Turnstile 验证已通过")
+        n = turnstile_token_len(sb)
+        if n > 0:
+            print(f"✅ Turnstile 验证已通过 (token_len={n})")
             return True
         sb.sleep(1)
-    print("❌ Turnstile 验证超时未通过")
+    print("❌ Turnstile token 仍为空")
     return False
+
+# 关闭 Cookie 同意弹窗（走欧洲代理 IP 时会出现 Consent / Do not consent，会挡住 Turnstile）
+_CONSENT_JS = r"""
+(() => {
+  const words = ['do not consent', 'consent', 'accept all', 'reject all', 'agree', 'i accept'];
+  const btns = Array.from(document.querySelectorAll('button, [role="button"], a'));
+  for (const w of words) {
+    const b = btns.find(x => (x.innerText || '').trim().toLowerCase() === w && x.getBoundingClientRect().width > 0);
+    if (b) { b.click(); return w; }
+  }
+  return '';
+})()
+"""
+
+def dismiss_consent(sb):
+    for _ in range(3):
+        try:
+            hit = js_eval(sb, _CONSENT_JS)
+        except Exception:
+            hit = ""
+        if hit:
+            print(f"🍪 已关闭 Cookie 同意弹窗: '{hit}'")
+            sb.sleep(2)
+        else:
+            return
 
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -660,6 +693,7 @@ def main():
             # 点击外部续期按钮等待弹窗
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
+                dismiss_consent(sb)
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
                 sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
@@ -673,8 +707,14 @@ def main():
             # 处理弹窗中的 Turnstile
             print("🔒 检测弹窗中的 Turnstile 验证...")
             turnstile_passed = False
-            for attempt in range(1, 4):
+            dismiss_consent(sb)
+            for attempt in range(1, 5):
+                if turnstile_token_len(sb) > 0:
+                    print("✅ Turnstile 已自动通过")
+                    turnstile_passed = True
+                    break
                 try:
+                    dismiss_consent(sb)
                     sb.uc_gui_click_captcha()
                     time.sleep(12)
                 except Exception as e:
