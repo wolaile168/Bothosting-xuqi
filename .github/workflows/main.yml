@@ -5,9 +5,15 @@ on:
     types: [active_cron] # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
   workflow_dispatch:     # 保留手动触发按钮
 
+# 同一时间只跑一个续期任务，避免重复触发导致并发登录
+concurrency:
+  group: renew-bot
+  cancel-in-progress: false
+
 jobs:
   Renew-bot:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       actions: write
       contents: read
@@ -19,15 +25,18 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests
+          pip install -r requirements.txt
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
+        id: proxy
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
@@ -36,6 +45,8 @@ jobs:
 
       - name: 🚀 运行续期脚本
         env:
+          IS_PROXY: "true"
+          PROXY_SERVER: "socks5://127.0.0.1:1080"
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
