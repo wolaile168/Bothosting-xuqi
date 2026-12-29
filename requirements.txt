@@ -1,0 +1,11 @@
+# Bothosting-xuqi 的 Python 依赖（GitHub Actions: windows-latest / Python 3.12）
+# 作用：
+#   1. 让 setup-python 的 cache: 'pip' 有文件可缓存（没有这个文件时 setup-python 会直接报错退出）
+#   2. 锁住本次验证过的版本，避免 seleniumbase 升级后接口变化
+# 说明：
+#   - PySocks 必须显式声明：requests 走 socks5h 代理需要它，seleniumbase 在 Windows 上不会带
+#   - pyautogui 仅在 Windows 安装：seleniumbase 只在 Linux 上把它当基础依赖
+seleniumbase==4.60.5
+requests>=2.32,<3
+PySocks>=1.7.1
+pyautogui>=0.9.54; sys_platform == "win32"
