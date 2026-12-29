@@ -35,6 +35,43 @@ def send_telegram_message(message: str):
     except Exception as e:
         print(f"❌ Telegram 发送失败: {e}")
 
+def send_telegram_photo(path: str, caption: str = "") -> bool:
+    """把截图发到 Telegram (sendPhoto, 图文一条)。未配置/发送失败返回 False, 调用方回退到文本通知。"""
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return False
+    if not path or not os.path.exists(path):
+        return False
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto"
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(url, data={"chat_id": TG_CHAT_ID, "caption": (caption or "")[:1000]},
+                              files={"photo": (os.path.basename(path), f, "image/png")}, timeout=30)
+        if r.ok:
+            print(f"✅ Telegram 截图已发送: {path}")
+            return True
+        print(f"⚠️ Telegram 截图发送失败: HTTP {r.status_code}")
+    except Exception as e:
+        print(f"⚠️ Telegram 截图发送失败: {str(e)[:120]}")
+    return False
+
+
+def _shot(sb, name: str, label: str = "") -> bool:
+    """保存截图到工作目录 (artifact 会自动收集 *.png); 失败不影响主流程。"""
+    try:
+        sb.save_screenshot(name)
+        print(f"📸 截图已保存: {name}{(' ' + label) if label else ''}")
+        return True
+    except Exception as e:
+        print(f"⚠️ 截图失败({name}): {str(e)[:80]}")
+        return False
+
+
+def _notify_with_photo(message: str, path: str):
+    """优先发带截图的 Telegram 通知, 截图不存在或发送失败时回退到纯文本。"""
+    if not send_telegram_photo(path, message):
+        send_telegram_message(message)
+
+
 # 通知格式
 def format_notification(status: str, extra: str = "", error: str = "", expiry_date: str = "") -> str:
     local_time = time.gmtime(time.time() + 8 * 3600)
@@ -598,6 +635,54 @@ def turnstile_token(sb) -> str:
     return token if isinstance(token, str) else ""
 
 
+# 点击点最上层的元素: 用来判断点击会不会被广告 iframe / 遮罩层挡住
+_ELEMENT_AT_POINT_JS = """
+var el = document.elementFromPoint(%d, %d);
+if (!el) return 'null';
+var desc = el.tagName;
+if (el.id) desc += '#' + el.id;
+var cls = (typeof el.className === 'string') ? el.className : (el.getAttribute('class') || '');
+if (cls) desc += '.' + cls.trim().split(/\\s+/).slice(0, 2).join('.');
+if (el.tagName === 'IFRAME' || el.tagName === 'FENCEFRAME') desc += ' src=' + String(el.src || '').slice(0, 80);
+return desc;
+"""
+
+# 点击点被广告 iframe 盖住时: 把广告层设成 pointer-events:none, 让点击穿透到 Turnstile
+_CLEAR_AD_AT_POINT_JS = """
+var el = document.elementFromPoint(%d, %d);
+if (!el) return '';
+var src = (el.tagName === 'IFRAME' || el.tagName === 'FENCEFRAME') ? String(el.src || '') : '';
+if (!/googlesyndication|doubleclick|adservice|googleadservices/i.test(src)) return '';
+el.style.pointerEvents = 'none';
+return src.slice(0, 100);
+"""
+
+
+def _element_at(sb, x, y) -> str:
+    try:
+        return str(js(sb, _ELEMENT_AT_POINT_JS % (int(x), int(y)), "") or "")
+    except Exception:
+        return ""
+
+
+def _clear_ad_at_point(sb, x, y) -> str:
+    """返回被置灰的广告 iframe src (空串表示点击点没被广告挡住)。"""
+    try:
+        return str(js(sb, _CLEAR_AD_AT_POINT_JS % (int(x), int(y)), "") or "")
+    except Exception:
+        return ""
+
+
+def _wait_token(sb, seconds: float, poll: float = 1.0) -> bool:
+    """点击后轮询等待 token, 期间不再重复点击 (重复点击会打断 Cloudflare 的校验)。"""
+    end = time.time() + max(0.0, seconds)
+    while time.time() < end:
+        if turnstile_token(sb):
+            return True
+        time.sleep(poll)
+    return bool(turnstile_token(sb))
+
+
 def _activate_window():
     """聚焦浏览器窗口, 保证合成点击落在页面里 (仅 X11 需要)。"""
     import shutil, subprocess
@@ -743,13 +828,16 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
 
 
 def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
-                    click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD) -> bool:
-    """轮询 token; 每轮最多点一次, 轮换 4 种点击方式; 点击后等满一轮看 token。
+                    click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD,
+                    tier_order=None, post_click_wait=25.0, shot_prefix="turnstile") -> bool:
+    """轮询 token; 每轮最多点一次, 按 tier_order 轮换点击方式;
+    点击后先等 post_click_wait 秒看 token (不重复点击), 没有 token 再换下一种方式。
     组件不可见 (invisible/managed 模式) 时不点击, 只等 token 自动出现。
     """
     if turnstile_token(sb):
         return True
 
+    order = tuple(tier_order) if tier_order else TIER_ORDER
     deadline = time.time() + timeout
     next_click = time.time() + first_wait
     clicks = 0
@@ -771,30 +859,45 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             if cdp_ifr is not None:
                 print(f"🔎 CDP 穿透 iframe: {cdp_ifr}")
             if st.get("present") or st.get("iframe"):
-                # 不重载页面的点击方式优先；uc_gui_click_captcha 会重新打开当前 URL，
-                # 在两步登录表单 / 续期弹窗这种 SPA 状态下会把已填内容冲掉，放最后兜底
-                tier = TIER_ORDER[attempts % len(TIER_ORDER)]
+                # 点击前先看点击点最上层是什么, 防止点到广告/遮罩上
+                coords = js(sb, TS_COORDS_JS % xpad, None)
+                if coords:
+                    cx, cy = int(coords["cx"]), int(coords["cy"])
+                    top = _element_at(sb, cx, cy)
+                    print(f"🔎 点击点 ({cx}, {cy}) 最上层元素: {top}")
+                    if top and top.startswith(("IFRAME", "FENCEFRAME")) and (
+                            "googlesyndication" in top or "doubleclick" in top):
+                        cleared = _clear_ad_at_point(sb, cx, cy)
+                        if cleared:
+                            print(f"⚠️ 点击点被广告 iframe 遮挡, 已设 pointer-events:none: {cleared}")
+                            print(f"🔎 处理后点击点最上层元素: {_element_at(sb, cx, cy)}")
+                _shot(sb, f"{shot_prefix}_r{clicks}_before.png", "(点击前)")
+                # 不重载页面的点击方式优先; 弹窗场景传 tier_order=(2, 1, 3) 排除 uc_gui_click_captcha
+                tier = order[attempts % len(order)]
                 attempts += 1
                 print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (方式 {tier + 1}/4)...")
                 click_turnstile(sb, tier=tier, xpad=xpad)
-                try:
-                    sb.save_screenshot("turnstile_debug.png")
-                    time.sleep(1.5)
-                    sb.save_screenshot("turnstile_after.png")
-                except Exception:
-                    pass
+                _shot(sb, f"{shot_prefix}_r{clicks}_after.png", "(点击后)")
+                if _wait_token(sb, min(post_click_wait, max(0.0, deadline - time.time()))):
+                    print(f"✅ {tag}已通过(已获取 token)")
+                    return True
+                next_click = time.time() + click_retry + random.uniform(0, click_jitter)
             else:
                 print(f"⏳ {tag}组件尚未渲染, 不点击, 等待 token...")
-            next_click = time.time() + click_retry + random.uniform(0, click_jitter)
-        time.sleep(2)
+                next_click = time.time() + 3
+        time.sleep(1)
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
 
-def handle_turnstile(sb, timeout=120, tag="Turnstile") -> bool:
+def handle_turnstile(sb, timeout=120, tag="Turnstile", tier_order=None,
+                     post_click_wait=25.0, shot_prefix="turnstile") -> bool:
     print("🛡️ 处理 Turnstile 验证...")
-    return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT)
+    return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT,
+                           tier_order=tier_order, post_click_wait=post_click_wait,
+                           shot_prefix=shot_prefix)
+
 # 获取当前出口ip（多源兜底；socks5:// 统一成 socks5h:// 让 DNS 也走代理）
 _IP_SOURCES = ("https://api.ipify.org", "https://api.ip.sb/ip", "https://ipinfo.io/ip", "https://ifconfig.me/ip")
 
@@ -899,7 +1002,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-29-tz-scan-v5"
+SCRIPT_VERSION = "2026-12-29-tz-scan-v6"
 
 
 # 主流程
@@ -1151,7 +1254,7 @@ def do_password_login(sb) -> bool:
             print(f"⚠️ {last_reason}")
             _login_diag(sb, f"login_turnstile_missing_{page_try}.png")
             continue
-        if not solve_turnstile(sb, timeout=120, tag="登录 Turnstile"):
+        if not solve_turnstile(sb, timeout=120, tag="登录 Turnstile", shot_prefix="login"):
             last_reason = "登录页 Turnstile 验证未通过（点击后拿不到 token）"
             print(f"⚠️ {last_reason}，准备重载登录页获取新的验证...")
             try:
@@ -1472,10 +1575,18 @@ def main() -> int:
             # 点 "Continue with the free plan" 后也可能再弹广告, 处理 Turnstile 前再确认一次
             ensure_no_ad(sb)
 
+            # 留档: 续期弹窗刚打开时的样子 (排查用)
+            sb.sleep(2)
+            _shot(sb, "modal_open.png", "(续期弹窗)")
+
             # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
+            # 弹窗内排除 tier 0 (uc_gui_click_captcha 会重开 URL, 直接冲掉弹窗),
+            # 点击后先等 25s 看 token, 不再 10s 就换方式连点
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb, timeout=30):
-                turnstile_passed = handle_turnstile(sb, timeout=120)
+                turnstile_passed = handle_turnstile(
+                    sb, timeout=150, tag="续期弹窗 Turnstile",
+                    tier_order=(2, 1, 3), post_click_wait=25.0, shot_prefix="modal")
             else:
                 print("ℹ️ 弹窗内未检测到 Turnstile (30s), 可能无需验证")
 
@@ -1485,13 +1596,11 @@ def main() -> int:
                     diag_turnstile_dom(sb)
                 except Exception:
                     pass
-                try:
-                    sb.save_screenshot("turnstile_failed.png")
-                    print("📸 已保存失败截图: turnstile_failed.png")
-                except Exception:
-                    pass
+                _shot(sb, "turnstile_failed.png", "(续期弹窗 Turnstile 失败)")
                 print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
+                fail_msg = format_notification("❌ 续期失败", error="续期弹窗 Turnstile 验证未通过")
+                if not send_telegram_photo("turnstile_failed.png", fail_msg):
+                    send_telegram_message(fail_msg)
                 return 3  # 退出码 3 = 续期失败
 
             # 点击续期按钮
@@ -1512,6 +1621,7 @@ def main() -> int:
             print("⏳ 等待新的过期时间...")
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
+            _shot(sb, "renew_result.png", "(续期后账单页)")
 
             # 提取新的到期日期和倒计时
             try:
@@ -1525,22 +1635,24 @@ def main() -> int:
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
                 if new_expiry:
                     print(f"📅 新的到期日期: {new_expiry}")
-                send_telegram_message(
+                _notify_with_photo(
                     format_notification(
                         "✅ 续期成功",
                         extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后",
                         expiry_date=new_expiry or "（未获取到）"
-                    )
+                    ),
+                    "renew_result.png",
                 )
             else:
                 if new_expiry and new_expiry != current_expiry:
                     print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
-                    send_telegram_message(
+                    _notify_with_photo(
                         format_notification(
                             "✅ 续期成功",
                             extra="到期日期已更新",
                             expiry_date=new_expiry
-                        )
+                        ),
+                        "renew_result.png",
                     )
                 else:
                     print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
