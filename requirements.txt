@@ -1,0 +1,10 @@
+# Auto-Renew-Bothosting Python 依赖（GitHub Actions: windows-latest / Python 3.12）
+# 说明：
+#   - seleniumbase 固定到本次修复验证过的版本；升级前请先本地跑一遍 app.py 的登录/续期流程
+#   - requests 带 socks5h 代理访问需要 PySocks，seleniumbase 并未在 Windows 上默认带上，必须显式声明
+#   - pyautogui 仅在 Windows 上安装（seleniumbase 只在 Linux 上把它当基础依赖），
+#     缺失时 app.py 会自动回退到 ctypes/Win32 鼠标事件，不会崩溃
+seleniumbase==4.60.5
+requests>=2.32,<3
+PySocks>=1.7.1
+pyautogui>=0.9.54; sys_platform == "win32"
