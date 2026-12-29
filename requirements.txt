@@ -1,2 +1,0 @@
-seleniumbase==4.60.5
-requests>=2.32.0,<3
