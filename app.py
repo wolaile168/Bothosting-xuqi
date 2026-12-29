@@ -635,6 +635,27 @@ def turnstile_token(sb) -> str:
     return token if isinstance(token, str) else ""
 
 
+TURNSTILE_RESET_JS = """
+try {
+    if (window.turnstile && typeof window.turnstile.reset === 'function') {
+        window.turnstile.reset();
+        return 'ok';
+    }
+    return 'no-api';
+} catch (e) { return 'err:' + String(e).slice(0, 60); }
+"""
+
+
+def turnstile_reset(sb) -> str:
+    """调用 Turnstile 官方 API 重置组件: 清掉 error / 卡死状态, 重新拉取一次全新挑战。
+    返回 'ok' 表示已重置; 其它值为未重置原因。"""
+    try:
+        r = js(sb, TURNSTILE_RESET_JS, "")
+        return str(r or "")
+    except Exception as e:
+        return f"err:{type(e).__name__}"
+
+
 # 点击点最上层的元素: 用来判断点击会不会被广告 iframe / 遮罩层挡住
 _ELEMENT_AT_POINT_JS = """
 var el = document.elementFromPoint(%d, %d);
@@ -707,6 +728,43 @@ def _activate_window():
         pass
 
 
+def _focus_chrome_window() -> bool:
+    """OS 级点击落在「鼠标坐标最上层的窗口」上: 如果 Chrome 被别的窗口(广告弹窗/控制台)盖住,
+    点击会打偏且没有任何报错。点击前把 Chrome 拉回前台。返回当前是否 Chrome 在前台。"""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+
+        def _cls(hwnd):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, buf, 256)
+            return buf.value
+
+        if _cls(user32.GetForegroundWindow()).startswith("Chrome_WidgetWin"):
+            return True
+        found = []
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, lparam):
+            if user32.IsWindowVisible(hwnd) and _cls(hwnd).startswith("Chrome_WidgetWin"):
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(EnumProc(_cb), 0)
+        if found:
+            user32.ShowWindow(found[0], 9)      # SW_RESTORE
+            user32.SetForegroundWindow(found[0])
+            time.sleep(0.4)
+            return _cls(user32.GetForegroundWindow()).startswith("Chrome_WidgetWin")
+    except Exception as e:
+        print(f"⚠️ 聚焦 Chrome 窗口失败: {str(e)[:80]}")
+        return True
+    return False
+
+
 def _windows_mouse_click(x: int, y: int) -> bool:
     try:
         import ctypes
@@ -770,6 +828,8 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
         ax = int(coords["cx"]) + sx
         ay = int(coords["cy"]) + sy + bar
         print(f"🖱️ 底层点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
+        if not _focus_chrome_window():
+            print("⚠️ Chrome 不在前台, 本次 OS 级点击可能打偏")
         _os_click(ax, ay)
         time.sleep(3)
         return True
@@ -829,9 +889,11 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
 
 def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
                     click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD,
-                    tier_order=None, post_click_wait=25.0, shot_prefix="turnstile") -> bool:
+                    tier_order=None, post_click_wait=25.0, shot_prefix="turnstile",
+                    reset_on_fail=True) -> bool:
     """轮询 token; 每轮最多点一次, 按 tier_order 轮换点击方式;
-    点击后先等 post_click_wait 秒看 token (不重复点击), 没有 token 再换下一种方式。
+    点击后先等 post_click_wait 秒看 token (不重复点击), 没有 token 就 turnstile.reset()
+    清掉组件可能停留的 error/卡死状态再换下一种方式重试。
     组件不可见 (invisible/managed 模式) 时不点击, 只等 token 自动出现。
     """
     if turnstile_token(sb):
@@ -881,6 +943,16 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
                 if _wait_token(sb, min(post_click_wait, max(0.0, deadline - time.time()))):
                     print(f"✅ {tag}已通过(已获取 token)")
                     return True
+                # 点击后没拿到 token: 组件可能停在 error/卡死状态, 继续点同一个框不会重新开始。
+                # 调 turnstile.reset() 清状态, 重新拉一次全新挑战; 有些模式下 reset 后会自动通过。
+                if reset_on_fail and time.time() < deadline - 8:
+                    rr = turnstile_reset(sb)
+                    print(f"🔄 点击后未拿到 token, 重置 Turnstile 组件: {rr or '无返回'}")
+                    if rr == "ok":
+                        time.sleep(1.5)
+                        if _wait_token(sb, min(8.0, max(0.0, deadline - time.time()))):
+                            print(f"✅ {tag}已通过(已获取 token)")
+                            return True
                 next_click = time.time() + click_retry + random.uniform(0, click_jitter)
             else:
                 print(f"⏳ {tag}组件尚未渲染, 不点击, 等待 token...")
@@ -892,11 +964,12 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
 
 
 def handle_turnstile(sb, timeout=120, tag="Turnstile", tier_order=None,
-                     post_click_wait=25.0, shot_prefix="turnstile") -> bool:
+                     post_click_wait=25.0, shot_prefix="turnstile",
+                     reset_on_fail=True) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT,
                            tier_order=tier_order, post_click_wait=post_click_wait,
-                           shot_prefix=shot_prefix)
+                           shot_prefix=shot_prefix, reset_on_fail=reset_on_fail)
 
 # 获取当前出口ip（多源兜底；socks5:// 统一成 socks5h:// 让 DNS 也走代理）
 _IP_SOURCES = ("https://api.ipify.org", "https://api.ip.sb/ip", "https://ipinfo.io/ip", "https://ifconfig.me/ip")
@@ -1002,7 +1075,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-29-tz-scan-v6"
+SCRIPT_VERSION = "2026-12-29-modal-reset-retry-v7"
 
 
 # 主流程
@@ -1428,6 +1501,100 @@ def click_outer_button(sb, index=None, selector=None) -> bool:
     return False
 
 
+# ====================== 续期弹窗流程 ======================
+# 弹窗里的 Turnstile 经常一次过不了 (Cloudflare 对短时间内连续两次挑战判定偏严, 组件停在
+# error/卡死状态后继续点同一个框不会重新开始)。所以弹窗流程做成「整轮重试」:
+# 失败 -> 刷新账单页 -> 重新找续期按钮 -> 重开弹窗 -> 面对一个全新的 Turnstile 挑战。
+RENEW_FALLBACK_SELECTORS = (
+    'type:button("Renew free plan")',
+    'button:contains("Renew free plan")',
+    '[class*="btn btn-primary btn-sm"]',
+)
+MODAL_MAX_ATTEMPTS = 3          # 续期弹窗整轮最多尝试次数
+MODAL_TURNSTILE_TIMEOUT = 130   # 每轮弹窗 Turnstile 最长等待秒数
+
+
+def _locate_renew_button(sb):
+    """在账单页找可用的外部续期按钮。返回 (index, selector, countdown_text)。
+    - 先 JS 扫描全部可见按钮 (不依赖固定文案/class)；
+    - 扫不到再用固定选择器兜底；
+    - 命中倒计时则 countdown_text 非空, index/selector 都为 None。"""
+    index, countdown, _text = None, None, ""
+    try:
+        index, countdown, _text = find_renew_outer_button(sb)
+    except Exception as e:
+        print(f"⚠️ 扫描续期按钮异常: {str(e)[:100]}")
+    selector = None
+    if index is None and not countdown:
+        for sel in RENEW_FALLBACK_SELECTORS:
+            try:
+                if sb.is_element_visible(sel):
+                    button_text = sb.get_text(sel)
+                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
+                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
+                    if match:
+                        countdown = match.group(1)
+                        print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
+                        break
+                    elif "Renew" in button_text:
+                        selector = sel
+                        print(f"✅ 续期按钮可用: '{button_text}'")
+                        break
+            except Exception:
+                pass
+    return index, selector, countdown
+
+
+def _open_renew_dialog(sb, renew_index, renew_selector, shot_name="modal_open.png") -> bool:
+    """点击外部续期按钮，处理中间可能出现的广告 / "Continue with the free plan" 提示，
+    直到续期弹窗 (含 Turnstile) 出现。返回弹窗是否已打开。"""
+    print("🔄 点击外部续期按钮，等待验证窗口...")
+    try:
+        sb.sleep(2)
+        if not click_outer_button(sb, renew_index, renew_selector):
+            raise RuntimeError("续期按钮点击未生效")
+        sb.sleep(6)
+    except Exception as e:
+        print(f"❌ 点击外部按钮失败: {e}")
+        return False
+
+    # 点击后偶尔盖着 Google 广告弹窗: 检测到就点它的 Close 关闭, 没有就跳过
+    ensure_no_ad(sb, renew_selector, renew_index)
+
+    # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
+    # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
+    continue_selectors = [
+        'button:contains("Continue with the free plan")',
+        'div[role="dialog"] button.btn-ghost:contains("Continue with the free plan")',
+        'xpath://button[contains(normalize-space(.), "Continue with the free plan")]',
+    ]
+    for _ in range(15):
+        clicked = False
+        for sel in continue_selectors:
+            try:
+                if sb.is_element_visible(sel):
+                    sb.click(sel)
+                    clicked = True
+                    print("🖱️ 已点击 'Continue with the free plan' 按钮, 等待续期弹窗...")
+                    sb.sleep(6)
+                    break
+            except Exception:
+                pass
+        if clicked:
+            break
+        if js(sb, TURNSTILE_EXISTS_JS, False):
+            break
+        sb.sleep(1)
+
+    # 点 "Continue with the free plan" 后也可能再弹广告, 处理 Turnstile 前再确认一次
+    ensure_no_ad(sb)
+
+    # 留档: 续期弹窗刚打开时的样子 (排查用)
+    sb.sleep(2)
+    _shot(sb, shot_name, "(续期弹窗)")
+    return True
+
+
 def main() -> int:
     global _BROWSER_TZ
     print("#" * 25)
@@ -1500,105 +1667,76 @@ def main() -> int:
             print("⚠️ 未能提取当前到期日期")
 
         # 寻找外部续期按钮：先 JS 扫描全部可见按钮（不依赖固定文案/class），扫不到再用原固定选择器兜底
-        outer_renew_selector = None
-        outer_renew_index = None
-        countdown_text = None
-        try:
-            outer_renew_index, countdown_text, _btn_text = find_renew_outer_button(sb)
-        except Exception as e:
-            print(f"⚠️ 扫描续期按钮异常: {str(e)[:100]}")
-        possible_selectors = [
-            'type:button("Renew free plan")',
-            'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
-        ]
+        outer_renew_index, outer_renew_selector, countdown_text = _locate_renew_button(sb)
 
-        if outer_renew_index is None and not countdown_text:
-            for selector in possible_selectors:
-                try:
-                    if sb.is_element_visible(selector):
-                        button_text = sb.get_text(selector)
-                        # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                        match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
-                        if match:
-                            countdown_text = match.group(1)
-                            print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
-                            break
-                        elif "Renew" in button_text:
-                            outer_renew_selector = selector
-                            print(f"✅ 续期按钮可用: '{button_text}'")
-                            break
-                except Exception as e:
-                    pass
-
-        # 点击外部续期按钮等待弹窗
+        # 点击外部续期按钮等待弹窗；Turnstile 失败则刷新账单页重开弹窗再试（全新的挑战）
         if outer_renew_selector or outer_renew_index is not None:
-            print("🔄 点击外部续期按钮，等待验证窗口...")
-            try:
-                sb.sleep(2)
-                if not click_outer_button(sb, outer_renew_index, outer_renew_selector):
-                    raise RuntimeError("续期按钮点击未生效")
-                sb.sleep(6)
-            except Exception as e:
-                print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return 3  # 退出码 3 = 续期失败
-
-            # 点击后偶尔盖着 Google 广告弹窗: 检测到就点它的 Close 关闭, 没有就跳过
-            ensure_no_ad(sb, outer_renew_selector, outer_renew_index)
-
-            # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
-            # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
-            continue_selectors = [
-                'button:contains("Continue with the free plan")',
-                'div[role="dialog"] button.btn-ghost:contains("Continue with the free plan")',
-                'xpath://button[contains(normalize-space(.), "Continue with the free plan")]',
-            ]
-            for _ in range(15):
-                clicked = False
-                for sel in continue_selectors:
+            turnstile_passed = False
+            fail_reason = "续期弹窗 Turnstile 验证未通过"
+            for modal_try in range(1, MODAL_MAX_ATTEMPTS + 1):
+                if modal_try > 1:
+                    print(f"🔁 续期弹窗第 {modal_try}/{MODAL_MAX_ATTEMPTS} 次尝试："
+                          f"刷新账单页，重新打开弹窗获取全新的 Turnstile 挑战...")
                     try:
-                        if sb.is_element_visible(sel):
-                            sb.click(sel)
-                            clicked = True
-                            print("🖱️ 已点击 'Continue with the free plan' 按钮, 等待续期弹窗...")
-                            sb.sleep(6)
-                            break
+                        sb.open(f"{BASE_URL}/dash/billings")
+                        sb.wait_for_ready_state_complete()
+                        apply_timezone(sb)
+                        sb.sleep(3)
+                    except Exception as e:
+                        print(f"⚠️ 刷新账单页异常: {str(e)[:100]}")
+                        fail_reason = "刷新账单页失败，无法重试"
+                        break
+                    cur_url = ""
+                    try:
+                        cur_url = sb.get_current_url() or ""
                     except Exception:
                         pass
-                if clicked:
+                    if "/login" in cur_url:
+                        print(f"❌ 刷新后跳回登录页，登录态已失效: {cur_url}")
+                        fail_reason = "刷新后登录态失效"
+                        break
+                    outer_renew_index, outer_renew_selector, countdown_text = _locate_renew_button(sb)
+                    if outer_renew_index is None and not outer_renew_selector:
+                        # 刷新后按钮消失/进入冷却: 可能上一轮其实已续期成功, 交给后面的结果校验判断
+                        print("ℹ️ 刷新后未找到可用的续期按钮（可能已续期成功或进入冷却），停止重试")
+                        break
+                    _shot(sb, f"retry_{modal_try}_billings.png", "(重试前账单页)")
+
+                shot_prefix = "modal" if modal_try == 1 else f"modal_try{modal_try}"
+                if not _open_renew_dialog(sb, outer_renew_index, outer_renew_selector,
+                                          shot_name=f"{shot_prefix}_open.png"):
+                    fail_reason = "续期弹窗未能打开"
+                    if modal_try < MODAL_MAX_ATTEMPTS:
+                        continue
                     break
-                if js(sb, TURNSTILE_EXISTS_JS, False):
+
+                # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
+                # 弹窗内排除 tier 0 (uc_gui_click_captcha 会重开 URL, 直接冲掉弹窗),
+                # 点击后先等 25s 看 token, 没拿到就 turnstile.reset() 重置组件再重试
+                if not wait_turnstile_present(sb, timeout=30):
+                    print("ℹ️ 弹窗内未检测到 Turnstile (30s), 可能无需验证")
+                    turnstile_passed = True
                     break
-                sb.sleep(1)
 
-            # 点 "Continue with the free plan" 后也可能再弹广告, 处理 Turnstile 前再确认一次
-            ensure_no_ad(sb)
+                if handle_turnstile(
+                        sb, timeout=MODAL_TURNSTILE_TIMEOUT, tag="续期弹窗 Turnstile",
+                        tier_order=(2, 1, 3), post_click_wait=25.0,
+                        shot_prefix=shot_prefix, reset_on_fail=True):
+                    turnstile_passed = True
+                    break
 
-            # 留档: 续期弹窗刚打开时的样子 (排查用)
-            sb.sleep(2)
-            _shot(sb, "modal_open.png", "(续期弹窗)")
-
-            # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
-            # 弹窗内排除 tier 0 (uc_gui_click_captcha 会重开 URL, 直接冲掉弹窗),
-            # 点击后先等 25s 看 token, 不再 10s 就换方式连点
-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
-            if wait_turnstile_present(sb, timeout=30):
-                turnstile_passed = handle_turnstile(
-                    sb, timeout=150, tag="续期弹窗 Turnstile",
-                    tier_order=(2, 1, 3), post_click_wait=25.0, shot_prefix="modal")
-            else:
-                print("ℹ️ 弹窗内未检测到 Turnstile (30s), 可能无需验证")
-
-            if not turnstile_passed:
-                print("❌ Turnstile 验证最终未通过, 打印现场诊断:")
+                # 本轮失败: 留档诊断, 下一轮刷新页面重开弹窗
+                print(f"❌ 第 {modal_try}/{MODAL_MAX_ATTEMPTS} 次续期弹窗 Turnstile 验证未通过, 现场诊断:")
                 try:
                     diag_turnstile_dom(sb)
                 except Exception:
                     pass
+                _shot(sb, f"{shot_prefix}_failed.png", "(续期弹窗 Turnstile 失败)")
+
+            if not turnstile_passed:
                 _shot(sb, "turnstile_failed.png", "(续期弹窗 Turnstile 失败)")
-                print("❌ Turnstile 验证最终未通过，脚本退出")
-                fail_msg = format_notification("❌ 续期失败", error="续期弹窗 Turnstile 验证未通过")
+                print(f"❌ {fail_reason}，脚本退出")
+                fail_msg = format_notification("❌ 续期失败", error=fail_reason)
                 if not send_telegram_photo("turnstile_failed.png", fail_msg):
                     send_telegram_message(fail_msg)
                 return 3  # 退出码 3 = 续期失败
